@@ -134,6 +134,17 @@ final class Page: NSObject {
             toast: (t, text) => post({ op: "toast", text }),
             engine: (t, json) => post({ op: "engine", json }),
             findServers: () => post({ op: "findServers" }),
+            // The on-device torrent engine (TorrentCenter): answers dxbi-tv.js's handoff with a
+            // local http://127.0.0.1:<port>/t/<hash> URL, like Android's bridge.torrentUrl
+            torrentUrl: (t, json) => new Promise((resolve) => {
+              const id = (ios.torrentAsked = (ios.torrentAsked || 0) + 1);
+              (ios.torrentAnswers = ios.torrentAnswers || {})[id] = resolve;
+              post({ op: "torrentUrl", id, json });
+              setTimeout(() => { if (ios.torrentAnswers[id]) { delete ios.torrentAnswers[id]; resolve(""); } }, 120000);
+            }),
+            // No question asked on an iPhone: with no streaming server up, playing the torrent
+            // on the device is the only way, so the handoff goes straight to torrentUrl
+            askTorrent: (t) => Promise.resolve(0),
             // Whether the streaming server answers (the page itself isn't allowed to reach an http:// one)
             serverUp: (t, url) => new Promise((resolve) => {
               const id = (ios.asked = (ios.asked || 0) + 1);
@@ -146,7 +157,7 @@ final class Page: NSObject {
             utcOffset: () => ios.utcOffset,
             isPhone: () => true,
             version: () => \(Json.quote(Self.version)),
-            // (no torrentUrl: an iPhone can't download torrents itself; a streaming server plays them)
+            // (torrents play on the device itself, through TorrentCenter's torrentUrl above)
           };
         })();
         """
@@ -244,6 +255,23 @@ final class Page: NSObject {
             Task { @MainActor in
                 let up = await Self.serverAnswers(body.string("url"))
                 js("(function (a) { const f = a && a[\(id)]; if (f) { delete a[\(id)]; f(\(up)); } })(window.__dxbiIos && window.__dxbiIos.answers)")
+            }
+        case "torrentUrl":
+            let id = body.int("id")
+            Task { @MainActor in
+                let url: String
+                do {
+                    let asked = Json.decode(body.string("json")) as? JSON ?? [:]
+                    url = try await TorrentCenter.shared.localURL(
+                        infoHash: asked.string("infoHash"),
+                        fileIdx: asked.int("fileIdx", -1),
+                        trackers: asked.strings("trackers"),
+                        name: asked.string("name"))
+                } catch {
+                    onToast?((error as? LocalizedError)?.errorDescription ?? "Couldn't start the torrent. Try another stream.")
+                    url = ""
+                }
+                js("(function (a) { const f = a && a[\(id)]; if (f) { delete a[\(id)]; f(\(Json.quote(url))); } })(window.__dxbiIos && window.__dxbiIos.torrentAnswers)")
             }
         case "findServers":
             // (not looked for yet on iPhone: Settings → Streaming server takes an address)

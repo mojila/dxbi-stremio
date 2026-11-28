@@ -58,6 +58,8 @@ final class Playback: Identifiable {
     var buffering = true
     var speed: Double = 1
     var tracks: [MPV.Track] = []
+    /** On-device torrent status line (peers, speed, %), while it buffers */
+    var torrentStatus: String?
     var fit = Fit.fit {
         didSet { mpv.gravity(fit.gravity) }
     }
@@ -121,6 +123,11 @@ final class Playback: Identifiable {
             if ended { self.finish(ended: true, next: self.nextTitle != nil && self.upNextSeconds > 0) }
             else { self.finish(ended: false, error: error) }
         }
+        // (a torrent playing off the device itself reports peers/speed while it buffers)
+        if TorrentCenter.shared.activeInfoHash != nil {
+            TorrentCenter.shared.onProgress = { [weak self] p in self?.torrentStatus = Self.torrentLine(p) }
+            torrentStatus = Self.torrentLine(TorrentCenter.shared.progress)
+        }
         let headers = (payload.object("headers") ?? [:]).compactMapValues { $0 as? String }
         if let size = payload.object("subtitleStyle")?.double("size"), size > 0 { mpv.subtitleScale(size / 100) }
         mpv.gravity(fit.gravity)
@@ -162,6 +169,25 @@ final class Playback: Identifiable {
     }
 
     // MARK: - Skip intro, up next
+
+    /** One line for the buffering overlay while a torrent arrives (peers, speed, %) */
+    static func torrentLine(_ p: TorrentCenter.Progress) -> String {
+        switch p.state {
+        case "metadata": return "Finding torrent details…"
+        case "stalled": return "Waiting for people sharing this…"
+        case "error": return "The torrent failed"
+        case "seeding": return "Downloaded · still sharing"
+        default:
+            let n = p.peers + p.seeds
+            return "\(Int((p.fraction * 100).rounded()))% · \(n) peer\(n == 1 ? "" : "s") · \(rate(p.downloadRate))/s"
+        }
+    }
+
+    private static func rate(_ bytes: Double) -> String {
+        if bytes >= 1_000_000 { return String(format: "%.1f MB", bytes / 1_000_000) }
+        if bytes >= 1_000 { return String(format: "%.0f KB", bytes / 1_000) }
+        return "\(Int(bytes)) B"
+    }
 
     /** The intro, recap or credits playing now */
     var segment: Segment? {
@@ -346,6 +372,8 @@ final class Playback: Identifiable {
         guard !closing else { return }
         closing = true
         timer?.invalidate()
+        TorrentCenter.shared.onProgress = nil
+        TorrentCenter.shared.release()
         let at = position, length = duration
         pip.end()
         mpv.quit()

@@ -42,9 +42,10 @@
   // ---------------------------------------------------------------------------
   const PHONE = (() => { try { return !!bridge.isPhone(); } catch (_) { return false; } })();
   tv.phone = PHONE;
-  // (Android phones download torrents themselves, with dx.bi's torrent engine: Downloads.kt. An
-  // iPhone has no engine, so no torrentUrl)
-  tv.torrentDownloads = PHONE && !!bridge.torrentUrl;
+  // (Android phones download torrents themselves, with dx.bi's torrent engine: Downloads.kt.
+  // iPhones play them on the device too (TorrentCenter), but can't resolve download links yet,
+  // so only a bridge without serverUp — Android — offers torrent downloads)
+  tv.torrentDownloads = PHONE && !!bridge.torrentUrl && !bridge.serverUp;
   // Words written for a TV, as a phone shows them
   // (and words written for a computer, as a TV or phone shows them: settings said "on this PC only")
   const forDevice = (text) => {
@@ -680,7 +681,7 @@
     // on in dx.bi settings (off by default: debrid, or a computer's streaming server, is the usual way);
     // otherwise the choice is offered for this stream
     let torrent = false;
-    // (an iPhone can't download torrents itself: without a streaming server they can't play)
+    // (an iPhone plays torrents on the device itself through its torrentUrl bridge, like a TV)
     // (an iPhone's page can't reach the server, so Stremio may not have made its address: made here)
     const server = bridge.serverUp && stream.infoHash ? (await profileSettings()).streamingServerUrl : "";
     if (!url && server && serverUp) {
@@ -729,7 +730,8 @@
       // (an addon's "sources" reach the player as "announce")
       const trackers = [...(stream.announce || []), ...(stream.sources || [])].filter((x) => /^tracker:/.test(x)).map((x) => x.replace(/^tracker:/, ""));
       const name = (stream.behaviorHints && stream.behaviorHints.filename) || "";
-      url = native.torrentUrl(JSON.stringify({ infoHash: stream.infoHash, fileIdx: Number.isInteger(stream.fileIdx) ? stream.fileIdx : -1, trackers, name })) || null;
+      // (await: an iPhone answers through a promise, Android straight away)
+      url = await native.torrentUrl(JSON.stringify({ infoHash: stream.infoHash, fileIdx: Number.isInteger(stream.fileIdx) ? stream.fileIdx : -1, trackers, name })) || null;
       torrent = !!url;
       if (!url) {
         handoff = null;

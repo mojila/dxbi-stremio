@@ -30,7 +30,16 @@ struct PlayerScreen: View {
             Color.black.ignoresSafeArea()
             VideoSurface(mpv: playback.mpv).ignoresSafeArea()
             Gestures(handler: gestures).ignoresSafeArea()
-            if playback.buffering && seekPreview == nil { ProgressView().controlSize(.large).tint(.white).allowsHitTesting(false) }
+            if playback.buffering && seekPreview == nil {
+                VStack(spacing: 12) {
+                    ProgressView().controlSize(.large).tint(.white)
+                    if let status = playback.torrentStatus {
+                        Text(status).font(.subheadline).foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(.black.opacity(0.55), in: Capsule())
+                    }
+                }.allowsHitTesting(false)
+            }
             if visible && !locked { controls.transition(.opacity) }
             overlays
         }

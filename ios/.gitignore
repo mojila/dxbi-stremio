@@ -5,4 +5,4 @@ Payload/
 *.ipa
 out/
 TorrentEngine/vendor/build/
-TorrentEngine/vendor/*.xcframework
+TorrentEngine/vendor/LibTorrent.xcframework
