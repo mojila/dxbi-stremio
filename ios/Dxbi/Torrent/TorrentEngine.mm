@@ -10,20 +10,20 @@
 
 #import "TorrentEngine.h"
 
-#include <LibTorrent/libtorrent/session.hpp>
-#include <LibTorrent/libtorrent/add_torrent_params.hpp>
-#include <LibTorrent/libtorrent/magnet_uri.hpp>
-#include <LibTorrent/libtorrent/torrent_info.hpp>
-#include <LibTorrent/libtorrent/torrent_handle.hpp>
-#include <LibTorrent/libtorrent/torrent_status.hpp>
-#include <LibTorrent/libtorrent/alert_types.hpp>
-#include <LibTorrent/libtorrent/read_resume_data.hpp>
-#include <LibTorrent/libtorrent/write_resume_data.hpp>
-#include <LibTorrent/libtorrent/bencode.hpp>
-#include <LibTorrent/libtorrent/bdecode.hpp>
-#include <LibTorrent/libtorrent/error_code.hpp>
-#include <LibTorrent/libtorrent/hex.hpp>
-#include <LibTorrent/libtorrent/sha1_hash.hpp>
+#include <libtorrent/session.hpp>
+#include <libtorrent/add_torrent_params.hpp>
+#include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/torrent_info.hpp>
+#include <libtorrent/torrent_handle.hpp>
+#include <libtorrent/torrent_status.hpp>
+#include <libtorrent/alert_types.hpp>
+#include <libtorrent/read_resume_data.hpp>
+#include <libtorrent/write_resume_data.hpp>
+#include <libtorrent/bencode.hpp>
+#include <libtorrent/bdecode.hpp>
+#include <libtorrent/error_code.hpp>
+#include <libtorrent/hex.hpp>
+#include <libtorrent/sha1_hash.hpp>
 
 #include <map>
 #include <memory>
@@ -41,16 +41,16 @@ bool isVideoFile(std::string const &name) {
     for (auto &c : lower) c = (char)tolower((unsigned char)c);
     const char *exts[] = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".webm", ".wmv", ".mpg", ".mpeg", ".3gp", ".flv", ".ogv"};
     for (auto e : exts) {
-        if (lower.size() >= strlen(e) && lower.compare(lower.size() - strlen(e), strlen(e), e) == 0) return true;
+        size_t len = strlen(e);
+        if (lower.size() >= len && lower.compare(lower.size() - len, len, e) == 0) return true;
     }
     return false;
 }
 
-lt::sha1_hash hashFromHex(NSString *hex, lt::error_code &ec) {
+lt::sha1_hash hashFromHex(NSString *hex) {
     std::string s([hex UTF8String] ?: "");
-    if (s.size() != 40) { ec = lt::errors::invalid_info_hash; return lt::sha1_hash(); }
     lt::sha1_hash h;
-    if (!lt::aux::from_hex(s, h.data())) ec = lt::errors::invalid_info_hash;
+    if (s.size() != 40 || !lt::aux::from_hex(s, h.data())) return lt::sha1_hash();
     return h;
 }
 
@@ -91,23 +91,26 @@ lt::sha1_hash hashFromHex(NSString *hex, lt::error_code &ec) {
     std::vector<lt::alert *> alerts;
     _session->pop_alerts(&alerts);
     for (auto *a : alerts) {
+        std::string hex;
+        NSString *message = nil;
         if (auto *e = lt::alert_cast<lt::torrent_error_alert>(a)) {
-            _errors[e->handle.info_hashes().v1.to_string()] = e->error.message();
+            hex = e->handle.info_hashes().v1.to_string();
+            message = @(e->error.message().c_str());
         } else if (auto *e = lt::alert_cast<lt::file_error_alert>(a)) {
-            _errors[e->handle.info_hashes().v1.to_string()] = e->error.message();
+            hex = e->handle.info_hashes().v1.to_string();
+            message = @(e->error.message().c_str());
         } else if (auto *e = lt::alert_cast<lt::metadata_failed_alert>(a)) {
-            _errors[e->handle.info_hashes().v1.to_string()] = "Couldn't fetch this torrent's details. Try another stream.";
+            hex = e->handle.info_hashes().v1.to_string();
+            message = @"Couldn't fetch this torrent's details. Try another stream.";
         }
+        if (message) _errors[hex] = std::string([message UTF8String] ?: "");
     }
 }
 
-- (nullable lt::torrent_handle)handleFor:(NSString *)infoHash {
-    lt::error_code ec;
-    auto h = hashFromHex(infoHash, ec);
-    if (ec) return std::nullopt;
-    auto found = _session->find_torrent(lt::info_hash_t(h));
-    if (!found.is_valid()) return std::nullopt;
-    return found;
+- (lt::torrent_handle)handleFor:(NSString *)infoHash {
+    lt::sha1_hash h = hashFromHex(infoHash);
+    if (h.is_all_zeros()) return lt::torrent_handle();
+    return _session->find_torrent(h);
 }
 
 - (BOOL)addMagnet:(NSString *)magnet fileIndex:(NSInteger)fileIndex error:(NSError **)error {
@@ -117,7 +120,7 @@ lt::sha1_hash hashFromHex(NSString *hex, lt::error_code &ec) {
         return NO;
     };
     // Storage sanity: refuse when the disk is nearly full
-    if (YES) {
+    {
         NSError *fsError = nil;
         auto attrs = [[NSFileManager defaultManager] attributesOfFileSystemForPath:@(_storage.c_str()) error:&fsError];
         long long free = [attrs[NSFileSystemFreeSize] longLongValue];
@@ -127,48 +130,53 @@ lt::sha1_hash hashFromHex(NSString *hex, lt::error_code &ec) {
     }
     lt::error_code ec;
     lt::add_torrent_params atp = lt::parse_magnet_uri([magnet UTF8String] ?: "", ec);
-    if (ec) return fail(@"Couldn't start the torrent. Try another stream.");
+    if (ec || !atp.info_hashes.has_v1()) return fail(@"Couldn't start the torrent. Try another stream.");
     std::string hex = atp.info_hashes.v1.to_string();
-    if (_session->find_torrent(atp.info_hashes).is_valid()) return YES; // already there
+    if (_session->find_torrent(atp.info_hashes.v1).is_valid()) return YES; // already there
     atp.save_path = _storage;
+    atp.storage_mode = lt::storage_mode_sparse;
     // Resume data from a previous run, if any
     {
-        NSString *resume = [NSString stringWithFormat:@"@%@/%@.resume",
-                            @(_storage.c_str()), @((hex).c_str())];
+        NSString *resume = [NSString stringWithFormat:@"@%@/%@.resume", @(_storage.c_str()), @(hex.c_str())];
         if (NSData *data = [NSData dataWithContentsOfFile:resume]) {
             lt::bdecode_node node;
             lt::error_code dec_ec;
-            lt::bdecode({(const char *)data.bytes, (int)data.length}, node, dec_ec);
-            if (!dec_ec) atp = lt::read_resume_data(node);
+            const char *begin = (const char *)data.bytes;
+            lt::bdecode(begin, begin + data.length, node, dec_ec);
+            if (!dec_ec) {
+                lt::add_torrent_params resumed = lt::read_resume_data(node);
+                resumed.save_path = _storage;
+                atp = resumed;
+            }
         }
     }
     lt::torrent_handle h = _session->add_torrent(std::move(atp));
+    (void)h;
     _errors.erase(hex);
-    // File choice waits for metadata (done lazily in -chooseFile below on first status/filePath)
+    // File choice waits for metadata (done lazily in -chooseFile on first status/filePath)
     _files[hex] = (int)fileIndex;
     h.set_sequential_download(true);
     h.resume();
-    (void)h;
     return YES;
 }
 
 /// Picks the file once metadata is in: fileIdx when valid, else biggest video file.
 - (int)chooseFile:(lt::torrent_handle)h hex:(const std::string &)hex {
     if (!h.has_metadata()) return -2;
-    auto ti = h.torrent_file();
-    int count = ti->num_files();
+    auto files = h.torrent_file()->files();
+    int count = files.num_files();
     int wanted = _files[hex];
-    auto isVideo = [&](int i) { return isVideoFile(ti->files().file_path(i)); };
+    auto isVideo = [&](int i) { return isVideoFile(files.file_path(i)); };
     if (wanted < 0 || wanted >= count || !isVideo(wanted)) {
         wanted = -1;
         std::int64_t biggest = -1;
         for (int i = 0; i < count; i++) {
             if (!isVideo(i)) continue;
-            if (ti->files().file_size(i) > biggest) { biggest = ti->files().file_size(i); wanted = i; }
+            if (files.file_size(i) > biggest) { biggest = files.file_size(i); wanted = i; }
         }
         if (wanted < 0) { // no video file: biggest of all
             for (int i = 0; i < count; i++) {
-                if (ti->files().file_size(i) > biggest) { biggest = ti->files().file_size(i); wanted = i; }
+                if (files.file_size(i) > biggest) { biggest = files.file_size(i); wanted = i; }
             }
         }
     }
@@ -182,13 +190,12 @@ lt::sha1_hash hashFromHex(NSString *hex, lt::error_code &ec) {
     s.state = @"metadata";
     [self drainAlerts];
     std::string hex([infoHash UTF8String] ?: "");
-    auto found = [self handleFor:infoHash];
-    if (!found) {
+    lt::torrent_handle h = [self handleFor:infoHash];
+    if (!h.is_valid()) {
         auto it = _errors.find(hex);
         if (it != _errors.end()) { s.state = @"error"; s.errorMessage = @(it->second.c_str()); }
         return s;
     }
-    lt::torrent_handle h = *found;
     auto it = _errors.find(hex);
     if (it != _errors.end() && h.status().errc) {
         s.state = @"error";
@@ -209,87 +216,86 @@ lt::sha1_hash hashFromHex(NSString *hex, lt::error_code &ec) {
     s.seeds = st.num_seeds;
     std::vector<std::int64_t> fp;
     h.file_progress(fp);
-    auto ti = h.torrent_file();
-    std::int64_t total = ti->files().file_size(file);
+    auto total = h.torrent_file()->files().file_size(file);
     s.fileSize = total;
     s.progress = total > 0 && (int)fp.size() > file ? (double)fp[file] / (double)total : st.progress;
-    if (h.is_seeding()) s.state = @"seeding";
+    if (st.is_seeding) s.state = @"seeding";
     else if (st.download_rate == 0 && s.progress < 1 && st.num_peers == 0) s.state = @"stalled";
     else s.state = @"downloading";
     return s;
 }
 
 - (nullable NSString *)filePathForInfoHash:(NSString *)infoHash {
-    auto found = [self handleFor:infoHash];
-    if (!found || !found->has_metadata()) return nil;
+    lt::torrent_handle h = [self handleFor:infoHash];
+    if (!h.is_valid() || !h.has_metadata()) return nil;
     std::string hex([infoHash UTF8String] ?: "");
-    int file = [self chooseFile:*found hex:hex];
+    int file = [self chooseFile:h hex:hex];
     if (file < 0) return nil;
-    std::string path = found->status().save_path + "/" + found->torrent_file()->files().file_path(file);
+    std::string path = h.status().save_path + "/" + h.torrent_file()->files().file_path(file);
     return @(path.c_str());
 }
 
 - (NSInteger)pieceLengthForInfoHash:(NSString *)infoHash {
-    auto found = [self handleFor:infoHash];
-    if (!found || !found->has_metadata()) return 0;
-    return found->torrent_file()->piece_length();
+    lt::torrent_handle h = [self handleFor:infoHash];
+    if (!h.is_valid() || !h.has_metadata()) return 0;
+    return h.torrent_file()->piece_length();
 }
 
 - (NSInteger)pieceCountForInfoHash:(NSString *)infoHash {
-    auto found = [self handleFor:infoHash];
-    if (!found || !found->has_metadata()) return 0;
-    return found->torrent_file()->num_pieces();
+    lt::torrent_handle h = [self handleFor:infoHash];
+    if (!h.is_valid() || !h.has_metadata()) return 0;
+    return h.torrent_file()->num_pieces();
 }
 
 - (BOOL)havePiece:(NSInteger)piece infoHash:(NSString *)infoHash {
-    auto found = [self handleFor:infoHash];
-    if (!found) return NO;
-    return found->have_piece(lt::piece_index_t((int)piece));
+    lt::torrent_handle h = [self handleFor:infoHash];
+    if (!h.is_valid()) return NO;
+    return h.have_piece(lt::piece_index_t((int)piece));
 }
 
 - (void)requestPiece:(NSInteger)piece infoHash:(NSString *)infoHash deadlineMs:(NSInteger)deadlineMs {
-    auto found = [self handleFor:infoHash];
-    if (!found) return;
-    found->set_piece_deadline(lt::piece_index_t((int)piece), (int)deadlineMs,
-                              lt::torrent_handle::alert_when_available);
+    lt::torrent_handle h = [self handleFor:infoHash];
+    if (!h.is_valid()) return;
+    h.set_piece_deadline(lt::piece_index_t((int)piece), (int)deadlineMs,
+                         lt::torrent_handle::alert_when_available);
 }
 
 - (NSInteger)pieceForFileOffset:(long long)offset inPiece:(NSInteger *)inPiece infoHash:(NSString *)infoHash {
-    auto found = [self handleFor:infoHash];
-    if (!found || !found->has_metadata()) return -1;
+    lt::torrent_handle h = [self handleFor:infoHash];
+    if (!h.is_valid() || !h.has_metadata()) return -1;
     std::string hex([infoHash UTF8String] ?: "");
     int file = _files[hex];
     if (file < 0) return -1;
-    lt::peer_request r = found->torrent_file()->map_file(lt::file_index_t(file), offset, 0);
+    lt::peer_request r = h.torrent_file()->map_file(lt::file_index_t(file), offset, 0);
     if (inPiece) *inPiece = r.start;
     return (NSInteger)(int)r.piece;
 }
 
 - (void)removeTorrent:(NSString *)infoHash deleteFiles:(BOOL)deleteFiles {
-    auto found = [self handleFor:infoHash];
+    lt::torrent_handle h = [self handleFor:infoHash];
     std::string hex([infoHash UTF8String] ?: "");
-    if (found) {
+    if (h.is_valid()) {
         // Keep resume data so re-adding is instant
-        found->save_resume_data();
+        h.save_resume_data();
         for (int i = 0; i < 40; i++) {
             std::vector<lt::alert *> alerts;
             _session->pop_alerts(&alerts);
+            bool saved = false;
             for (auto *a : alerts) {
                 if (auto *rd = lt::alert_cast<lt::save_resume_data_alert>(a)) {
-                    if (rd->handle == *found) {
+                    if (rd->handle == h) {
                         std::vector<char> out = lt::write_resume_data_buf(rd->params);
-                        NSString *path = [NSString stringWithFormat:@"@%@/%@.resume",
-                                          @(_storage.c_str()), infoHash];
-                        [NSData dataWithBytes:out.data() length:out.size()];
+                        NSString *path = [NSString stringWithFormat:@"@%@/%@.resume", @(_storage.c_str()), infoHash];
                         [[NSData dataWithBytes:out.data() length:out.size()] writeToFile:path atomically:YES];
-                        i = 40;
+                        saved = true;
                         break;
                     }
                 }
             }
-            if (i < 40) [NSThread sleepForTimeInterval:0.05];
+            if (saved) break;
+            [NSThread sleepForTimeInterval:0.05];
         }
-        _session->remove_torrent(*found, deleteFiles ? lt::session::delete_files : lt::session::save_info_hash);
+        _session->remove_torrent(h, deleteFiles ? lt::session::delete_files : lt::remove_flags_t{});
     }
     _files.erase(hex);
     if (deleteFiles) {

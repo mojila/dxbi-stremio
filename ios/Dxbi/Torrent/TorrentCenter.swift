@@ -27,17 +27,22 @@ final class TorrentCenter: LocalHTTPServer.Source {
     private(set) var progress = Progress()
     var onProgress: ((Progress) -> Void)?
 
-    private var engine: TorrentEngine?
+    /// The engine outlives MainActor hops: libtorrent handles are thread-safe.
+    private final class EngineBox: @unchecked Sendable { var engine: TorrentEngine? }
+    private let box = EngineBox()
+    private var engine: TorrentEngine? {
+        get { box.engine }
+        set { box.engine = newValue }
+    }
+
     private let server = LocalHTTPServer()
-    private var activeHash: String?
+    private(set) var activeInfoHash: String?
     private var poller: Task<Void, Never>?
     private let extraTrackers = [
         "udp://tracker.opentrackr.org:1337/announce",
         "udp://open.stealth.si:80/announce",
         "udp://exodus.desync.com:6969/announce",
     ]
-
-    var activeInfoHash: String? { activeHash }
 
     // MARK: - Play
 
@@ -47,15 +52,16 @@ final class TorrentCenter: LocalHTTPServer.Source {
      */
     func localURL(infoHash: String, fileIdx: Int, trackers: [String], name: String) async throws -> String {
         let hash = infoHash.lowercased()
-        let engine = try self.engine()
-        if activeHash != hash {
+        let engine = try requireEngine()
+        if activeInfoHash != hash {
             release()
             let magnet = Self.magnet(hash: hash, trackers: trackers + extraTrackers, name: name)
-            var error: NSError?
-            guard engine.addMagnet(magnet, fileIndex: fileIdx, error: &error) else {
-                throw Failure(message: error?.localizedDescription ?? "Couldn't start the torrent. Try another stream.")
+            do {
+                try engine.addMagnet(magnet, fileIndex: fileIdx)
+            } catch {
+                throw Failure(message: (error as NSError).localizedDescription)
             }
-            activeHash = hash
+            activeInfoHash = hash
             startPolling(hash: hash)
         }
         if server.port == nil {
@@ -66,50 +72,50 @@ final class TorrentCenter: LocalHTTPServer.Source {
         }
         // Wait for metadata (file list) so the size is known, like Android's fetchMagnet
         for _ in 0..<240 {
-            if (engine.statusForInfoHash(hash).fileSize) > 0 { break }
-            if engine.statusForInfoHash(hash).state == "error" {
-                let message = engine.statusForInfoHash(hash).errorMessage
+            let status = engine.status(forInfoHash: hash)
+            if status.fileSize > 0 { break }
+            if status.state == "error" {
+                let message = status.errorMessage
                 release()
                 throw Failure(message: message ?? "Couldn't fetch this torrent's details. Try another stream.")
             }
             try? await Task.sleep(for: .milliseconds(250))
         }
-        guard (engine.statusForInfoHash(hash).fileSize) > 0 else {
+        guard engine.status(forInfoHash: hash).fileSize > 0 else {
             release()
             throw Failure(message: "Couldn't fetch this torrent's details. Try another stream.")
         }
-        return http://127.0.0.1:\(port)/t/\(hash)"
+        return "http://127.0.0.1:\(port)/t/\(hash)"
     }
 
-    /// The player closed: stop serving. The torrent leaves the session (resume
-    /// data + files kept, so replaying resumes instantly); pass deleteFiles
-    /// only when clearing the cache.
+    /** The player closed: stop serving. The torrent leaves the session (resume
+        data + files kept, so replaying resumes instantly). */
     func release() {
         poller?.cancel()
         poller = nil
         progress = Progress()
-        if let hash = activeHash {
-            activeHash = nil
-            let engine = engine
-            Task.detached { engine?.removeTorrent(hash, deleteFiles: false) }
+        if let hash = activeInfoHash {
+            activeInfoHash = nil
+            let box = box
+            Task.detached { box.engine?.removeTorrent(hash, deleteFiles: false) }
         }
     }
 
-    /// Full reset (e.g. "clear cache" in Settings): stops everything, deletes files.
+    /** Full reset (e.g. "clear cache" in Settings): stops everything, deletes files. */
     func reset() {
-        if let hash = activeHash { engine?.removeTorrent(hash, deleteFiles: true) }
+        if let hash = activeInfoHash { box.engine?.removeTorrent(hash, deleteFiles: true) }
         release()
     }
 
     // MARK: - LocalHTTPServer.Source
 
     nonisolated func streamSize(infoHash: String) -> Int64? {
-        let size = engineRef?.statusForInfoHash(infoHash).fileSize ?? 0
-        return size > 0 ? Int64(size) : nil
+        let size = box.engine?.status(forInfoHash: infoHash).fileSize ?? 0
+        return size > 0 ? size : nil
     }
 
     nonisolated func mimeType(infoHash: String) -> String {
-        let path = engineRef?.filePathForInfoHash(infoHash) ?? ""
+        let path = box.engine?.filePath(forInfoHash: infoHash) ?? ""
         switch (path as NSString).pathExtension.lowercased() {
         case "mkv": return "video/x-matroska"
         case "avi": return "video/x-msvideo"
@@ -120,14 +126,14 @@ final class TorrentCenter: LocalHTTPServer.Source {
 
     /// Reads file bytes, waiting for pieces (up to ~2 min per 256 KB chunk).
     nonisolated func read(infoHash: String, offset: Int64, length: Int) async -> Data? {
-        guard let engine = engineRef else { return nil }
-        guard let path = engine.filePathForInfoHash(infoHash) else { return nil }
-        let pieceLength = engine.pieceLengthForInfoHash(infoHash)
+        guard let engine = box.engine else { return nil }
+        guard let path = engine.filePath(forInfoHash: infoHash) else { return nil }
+        let pieceLength = engine.pieceLength(forInfoHash: infoHash)
         guard pieceLength > 0 else { return nil }
         // Ask for the pieces covering this range, then wait for them
-        var piece = 0, inPiece = 0
+        var inPiece = 0
         let first = engine.piece(forFileOffset: offset, inPiece: &inPiece, infoHash: infoHash)
-        let last = engine.piece(forFileOffset: offset + Int64(length) - 1, inPiece: &piece, infoHash: infoHash)
+        let last = engine.piece(forFileOffset: offset + Int64(length) - 1, inPiece: &inPiece, infoHash: infoHash)
         guard first >= 0, last >= first else { return nil }
         for p in first...last {
             engine.requestPiece(p, infoHash: infoHash, deadlineMs: 15000)
@@ -147,9 +153,7 @@ final class TorrentCenter: LocalHTTPServer.Source {
 
     // MARK: - Private
 
-    private var engineRef: TorrentEngine? { engine }
-
-    private func engine() throws -> TorrentEngine {
+    private func requireEngine() throws -> TorrentEngine {
         if let engine { return engine }
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
             .appendingPathComponent("torrents", isDirectory: true)
@@ -177,7 +181,7 @@ final class TorrentCenter: LocalHTTPServer.Source {
         poller = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                let s = self.engine?.statusForInfoHash(hash)
+                let s = self.box.engine?.status(forInfoHash: hash)
                 self.progress = Progress(
                     fraction: s?.progress ?? 0,
                     downloadRate: s?.downloadRate ?? 0,

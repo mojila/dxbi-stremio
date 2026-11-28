@@ -92,4 +92,12 @@ targets:
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: X832G662SY
         SWIFT_OBJC_BRIDGING_HEADER: Dxbi/Torrent/Dxbi-Bridging-Header.h
+        # libtorrent's own Apple frameworks (its CMake links them; a static
+        # xcframework doesn't carry that over, so link them here)
+        OTHER_LDFLAGS: $(inherited) -framework SystemConfiguration -framework CoreFoundation
+        # libtorrent + Boost headers (vendor script builds/downloads them; the
+        # xcframework slice is picked per SDK, like its static library)
+        HEADER_SEARCH_PATHS: $(inherited) $(PROJECT_DIR)/TorrentEngine/vendor/build/boost_1_87_0
+        "HEADER_SEARCH_PATHS[sdk=iphoneos*]": $(inherited) $(PROJECT_DIR)/TorrentEngine/vendor/LibTorrent.xcframework/ios-arm64/Headers
+        "HEADER_SEARCH_PATHS[sdk=iphonesimulator*]": $(inherited) $(PROJECT_DIR)/TorrentEngine/vendor/LibTorrent.xcframework/ios-arm64-simulator/Headers
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
