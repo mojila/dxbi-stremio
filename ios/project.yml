@@ -13,7 +13,7 @@ settings:
     # where the app looks for its updates: the repository it was built from (the build sets it)
     DXBI_UPDATE_REPO: notdxbi/dxbi-stremio
     CURRENT_PROJECT_VERSION: "1"
-    DEVELOPMENT_TEAM: ""
+    DEVELOPMENT_TEAM: X832G662SY
     TARGETED_DEVICE_FAMILY: "1,2"
 packages:
   # Streamyfin's build of MPVKit: mpv with an AVFoundation video output, which picture in picture needs
@@ -84,6 +84,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.notdxbi.dxbi.ios
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        CODE_SIGNING_ALLOWED: NO
-        CODE_SIGN_IDENTITY: ""
+        CODE_SIGNING_ALLOWED: YES
+        CODE_SIGN_IDENTITY: Apple Development
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: X832G662SY
         INFOPLIST_KEY_UILaunchScreen_Generation: YES

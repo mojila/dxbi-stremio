@@ -1,5 +1,8 @@
 Dxbi.xcodeproj/
+Dxbi/Info.plist
 build/
 Payload/
 *.ipa
 out/
+TorrentEngine/vendor/build/
+TorrentEngine/vendor/*.xcframework
