@@ -44,15 +44,38 @@ final class Stremio {
     /** Settings → Play videos in another app */
     var otherApp: String? { didSet { cache.set(otherApp, forKey: "otherApp") } }
 
+    /**
+     * Settings → Streaming → Streaming HTTPS endpoint: the streaming server's https address. Kept by
+     * the app (Stremio keeps that one on the server, not on the account), and used as the streaming
+     * server URL when the account has none. [StreamingServerDefaults.httpsEndpoint] until changed
+     */
+    var streamingEndpoint: String { didSet { cache.set(streamingEndpoint, forKey: StreamingServerDefaults.endpointKey) } }
+
+    /**
+     * The streaming server's address (Stremio's Settings → Streaming → Streaming server URL): what the
+     * account says, or the HTTPS endpoint while the account has none (Stremio's own default is this
+     * phone, where no server runs)
+     */
+    var serverAddress: String {
+        let synced = profileSettings.string("streamingServerUrl")
+        if !synced.isEmpty, !StreamingServerDefaults.isThisPhone(synced) { return synced }
+        return streamingEndpoint.isEmpty ? StreamingServerDefaults.url : streamingEndpoint
+    }
+
     /** A short message over the screens (the page's toasts, errors) */
     var message: String?
     /** What the player is showing (the page's play payload), while it's open */
     var playback: Playback?
+    /** A stream on its way to the player (a torrent can take a while): the screen that says so */
+    var launch: Launch?
 
     @ObservationIgnored private var board: JSON?
     @ObservationIgnored private var nextTarget = Target.player
     @ObservationIgnored private var extrasTask: Task<Void, Never>?
     @ObservationIgnored private var lastContinue: String?
+    /** The launch a torrent's progress is reported to: a cancelled one hears nothing more */
+    @ObservationIgnored private var watchingTorrent: Launch?
+    @ObservationIgnored private var launchTask: Task<Void, Never>?
 
     /** Where the page waits, out of sight: a screen Stremio has nothing on */
     private static let parked = "#/dxbi"
@@ -60,8 +83,10 @@ final class Stremio {
     init() {
         guest = cache.bool(forKey: "guest")
         otherApp = cache.string(forKey: "otherApp")
+        streamingEndpoint = cache.string(forKey: StreamingServerDefaults.endpointKey) ?? StreamingServerDefaults.httpsEndpoint
         // the last of each, from the launch before
         apply("ctx", remembered("ctx"))
+        // (the page takes the server's address each time it's ready, before it's asked for anything)
         apply("board", remembered("board"))
         apply("continue_watching_preview", remembered("continue_watching_preview"))
         billboard = (savedList("x.billboard") ?? []).map(Title.init)
@@ -74,10 +99,11 @@ final class Stremio {
         page.onState = { [weak self] field, data in self?.apply(field, data, save: true) }
         page.onReady = { [weak self] in self?.started() }
         page.onGone = { [weak self] in self?.ready = false }
-        page.onToast = { [weak self] text in self?.show(text) }
+        page.onToast = { [weak self] text in self?.pageToast(text) }
         page.onPlay = { [weak self] json in self?.handOver(json) }
         page.onControl = { [weak self] c in self?.playback?.control(c) }
         Downloads.shared.stremio = self
+        TorrentCenter.shared.onStarting = { [weak self] in self?.torrentStarting() }
         for field in ["ctx", "board", "continue_watching_preview", "meta_details", "search", "discover", "library", "installed_addons", "remote_addons", "streaming_server"] {
             page.watch(field)
         }
@@ -89,6 +115,16 @@ final class Stremio {
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(4))
             if message == shown { message = nil }
+        }
+    }
+
+    /** The page's toast. While a launch screen shows the page's [dxbidebug] notes only fill the Console */
+    func pageToast(_ text: String) {
+        if text.hasPrefix("[dxbidebug]") {
+            print(text)
+            if launch == nil { show(String(text.dropFirst("[dxbidebug] ".count))) }
+        } else {
+            show(text)
         }
     }
 
@@ -111,6 +147,7 @@ final class Stremio {
         case "ctx":
             account = Account(data)
             profileSettings = data.object("settings") ?? [:]
+            page.serverAddress = serverAddress
         case "board":
             board = data
             allRows = Row.list(data)
@@ -253,6 +290,11 @@ final class Stremio {
     /** Plays one of [streams] (dx.bi keeps the next best ready in case it won't play) */
     func play(_ option: StreamOption, in target: Target = .player) {
         nextTarget = target == .player && otherApp != nil ? .otherApp : target
+        // (only the player shows the launch screen: a download or another app has its own)
+        if nextTarget == .player, let d = details {
+            launch = pendingLaunch(d.title, videoId: d.videoId)
+            watchLaunch()
+        }
         Task {
             let link = await dx("phone.play", option.index) as? String ?? option.play
             await ask("play", ["link": link])
@@ -384,6 +426,18 @@ final class Stremio {
 
     func updateSettings(_ changes: JSON) { Task { await ask("updateSettings", ["changes": changes]) } }
 
+    /** Profile → Playback → Streaming server URL: Stremio's own setting (kept with the account) */
+    func setServerURL(_ address: String) {
+        let url = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        updateSettings(["streamingServerUrl": url.isEmpty ? StreamingServerDefaults.url : url])
+    }
+
+    /** Profile → Playback → Streaming HTTPS endpoint: kept by the app, used while the account has no server URL */
+    func setEndpoint(_ address: String) {
+        streamingEndpoint = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        page.serverAddress = serverAddress
+    }
+
     func settings() async -> [Setting] {
         ((await ask("settings")) as? [Any] ?? []).compactMap { $0 as? JSON }.map(Setting.init)
     }
@@ -427,8 +481,88 @@ final class Stremio {
 
     // MARK: - Playback: the page hands a stream over (dxbi-tv.js startHandoff), the player reports back
 
+    /** Play was pressed: the screen that says the stream is on its way (the player replaces it) */
+    private func pendingLaunch(_ title: Title?, videoId: String?) -> Launch {
+        let episode: String
+        if let video = details?.videos.first(where: { $0.id == videoId }), let s = video.season, let e = video.episode {
+            episode = "S\(s), E\(e)" + (video.title.isEmpty ? "" : " · \(video.title)")
+        } else {
+            episode = title.map { "\(typeName($0.type)) · Getting the stream ready…" } ?? ""
+        }
+        return Launch(title: title?.name ?? "dx.bi", subtitle: episode, art: title?.backdrop ?? title?.art, torrent: false, status: "Getting the stream ready…")
+    }
+
+    /** The on-device engine started fetching a torrent: say so, and follow its peers and speed */
+    private func torrentStarting() {
+        guard var current = launch else { return }
+        guard TorrentCenter.shared.starting else {
+            // (the handoff failed: the page's toast says why, and it goes back to where it was)
+            launch = nil
+            watchingTorrent = nil
+            TorrentCenter.shared.onProgress = nil
+            return
+        }
+        current.torrent = true
+        current.status = Self.launchLine(TorrentCenter.shared.progress)
+        launch = current
+        watchingTorrent = current
+        TorrentCenter.shared.onProgress = { [weak self] progress in self?.torrentProgress(progress) }
+    }
+
+    private func torrentProgress(_ progress: TorrentCenter.Progress) {
+        guard var current = launch, current.torrent else { return }
+        current.status = Self.launchLine(progress)
+        launch = current
+        watchingTorrent = current
+    }
+
+    private static func launchLine(_ p: TorrentCenter.Progress) -> String {
+        if p.state == "metadata" { return "Finding torrent details…" }
+        let n = p.peers + p.seeds
+        let peers = n == 1 ? "1 peer" : "\(n) peers"
+        if p.downloadRate > 0 {
+            return "\(Int((p.fraction * 100).rounded()))% · \(peers) · \(Playback.rate(p.downloadRate))/s"
+        }
+        return p.fraction > 0 ? "\(Int((p.fraction * 100).rounded()))% · \(peers)" : "Looking for people sharing this…"
+    }
+
+    /** Cancel on the launch screen: the page goes back to where it was */
+    func cancelLaunch() {
+        launch = nil
+        launchTask?.cancel()
+        watchingTorrent = nil
+        TorrentCenter.shared.onProgress = nil
+        TorrentCenter.shared.release()
+        // (the page's handoff stops there, and it goes back)
+        page.js("window.__dxbiTv && window.__dxbiTv.cancelHandoff && window.__dxbiTv.cancelHandoff()")
+    }
+    /** Opened from here (a download, not the page): the launch screen goes too */
+    func clearLaunch() {
+        launch = nil
+        watchingTorrent = nil
+        TorrentCenter.shared.onProgress = nil
+    }
+
+    /**
+     * Gives up on a launch nobody finished: the page's torrentUrl bridge gives up after two
+     * minutes, so past that there's no player coming, and the screen must not sit there
+     */
+    private func watchLaunch() {
+        launchTask?.cancel()
+        launchTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(130))
+            guard !Task.isCancelled, let self, self.launch != nil else { return }
+            self.cancelLaunch()
+            self.show("That stream took too long to start. Try another one.")
+        }
+    }
+
     private func handOver(_ json: String) {
-        guard let payload = Json.decode(json) as? JSON else { return }
+        guard let payload = Json.decode(json) as? JSON else { launch = nil; return }
+        launch = nil
+        launchTask?.cancel()
+        watchingTorrent = nil
+        TorrentCenter.shared.onProgress = nil
         let target = nextTarget
         nextTarget = .player
         page.js("window.__dxbiIos.active = \(Json.quote(json))")
@@ -502,6 +636,7 @@ final class Stremio {
     /** A download, from the phone */
     func play(download item: Downloads.Item) {
         guard let payload = Downloads.shared.playback(item) else { return }
+        clearLaunch()
         let playback = Playback(payload: payload, stremio: self)
         self.playback = playback
         PlayerHost.show(playback, stremio: self)

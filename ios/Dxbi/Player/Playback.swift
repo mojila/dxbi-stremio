@@ -166,6 +166,8 @@ final class Playback: Identifiable {
             stremio?.progress(position: position, duration: duration, paused: paused)
         }
         nowPlaying()
+        // A torrent's pieces arrive after the picture does too (the launch screen has gone by then)
+        if TorrentCenter.shared.activeInfoHash != nil { torrentStatus = Self.torrentLine(TorrentCenter.shared.progress) }
     }
 
     // MARK: - Skip intro, up next
@@ -174,7 +176,10 @@ final class Playback: Identifiable {
     static func torrentLine(_ p: TorrentCenter.Progress) -> String {
         switch p.state {
         case "metadata": return "Finding torrent details…"
-        case "stalled": return "Waiting for people sharing this…"
+        case "stalled":
+            return p.peers + p.seeds == 0
+                ? "Waiting for people sharing this… the first pieces can take a little while"
+                : "Waiting for people sharing this…"
         case "error": return "The torrent failed"
         case "seeding": return "Downloaded · still sharing"
         default:
@@ -183,7 +188,7 @@ final class Playback: Identifiable {
         }
     }
 
-    private static func rate(_ bytes: Double) -> String {
+    static func rate(_ bytes: Double) -> String {
         if bytes >= 1_000_000 { return String(format: "%.1f MB", bytes / 1_000_000) }
         if bytes >= 1_000 { return String(format: "%.0f KB", bytes / 1_000) }
         return "\(Int(bytes)) B"

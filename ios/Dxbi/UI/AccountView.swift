@@ -272,6 +272,7 @@ private struct SettingRow: View {
 struct PlaybackSettingsView: View {
     @Environment(Stremio.self) private var stremio
     @State private var server = ""
+    @State private var endpoint = ""
 
     var body: some View {
         @Bindable var stremio = stremio
@@ -290,14 +291,26 @@ struct PlaybackSettingsView: View {
                 LanguagePicker(title: "Subtitles", value: settings.string("subtitlesLanguage")) { stremio.updateSettings(["subtitlesLanguage": $0]) }
             }
             Section {
-                TextField("http://192.168.1.10:11470", text: $server)
+                TextField(StreamingServerDefaults.url, text: $endpoint)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .onSubmit { stremio.updateSettings(["streamingServerUrl": server]) }
-                    .onAppear { server = settings.string("streamingServerUrl") }
+                    .onSubmit { stremio.setEndpoint(endpoint) }
+                    .onAppear { endpoint = stremio.streamingEndpoint }
             } header: {
-                Text("Streaming server")
+                Text("Streaming HTTPS endpoint")
+            } footer: {
+                Text("Stremio's own streaming server, at its https address (Settings → Streaming → Streaming HTTPS endpoint on a computer). Leave it empty to use the server URL below instead.")
+            }
+            Section {
+                TextField(StreamingServerDefaults.url, text: $server)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .onSubmit { stremio.setServerURL(server) }
+                    .onAppear { server = stremio.profileSettings.string("streamingServerUrl") }
+            } header: {
+                Text("Streaming server URL")
             } footer: {
                 Text("Torrents need Stremio (or dx.bi) running on a computer: put its address here. Debrid streams play without one.")
             }

@@ -620,9 +620,10 @@
   // Whether Stremio's streaming server (on this TV, or a computer picked in Settings) is answering
   async function streamingServerUp() {
     // An iPhone: Stremio's page (https) isn't allowed to reach a server at an http:// address, so
-    // Stremio always thinks it's offline there. The app asks the server itself
+    // Stremio always thinks it's offline there. The app asks the server itself, at the address the
+    // app's Settings → Playback gives it (Stremio's streaming server URL setting says the same)
     if (bridge.serverUp) {
-      const url = (await profileSettings()).streamingServerUrl;
+      const url = bridge.streamingServerUrl ? bridge.streamingServerUrl(TOKEN) : (await profileSettings()).streamingServerUrl;
       try { return !!url && !!(await bridge.serverUp(TOKEN, url)); } catch (_) { return false; }
     }
     try {
@@ -635,11 +636,13 @@
 
   async function startHandoff() {
     const hash = location.hash;
+    toast(`[dxbidebug] handoff ${hash.slice(0, 60)} · core ${core().getState ? "ok" : "missing"} · visible ${document.visibilityState}`, 9000);
     if (!/^#\/player\//.test(hash) || (handoff && handoff.hash === hash)) return;
     handoff = { hash, pending: true };
     let state = null;
     // With no streaming server online, torrents play on the TV itself: nothing to wait for
     const serverUp = await streamingServerUp();
+    toast(`[dxbidebug] server ${serverUp ? "up" : "down"}: ${bridge.streamingServerUrl ? bridge.streamingServerUrl(TOKEN) : "?"}`, 9000);
     // The player screen fills in over a moment: wait until the stream is known, and give the
     // title's details (name, episode, saved position) a few seconds more to arrive
     let known = 0;
@@ -658,8 +661,9 @@
       }
       await new Promise((r) => setTimeout(r, 250));
     }
-    if (location.hash !== hash || !state || !state.selected) { handoff = null; return; }
+    if (location.hash !== hash || !state || !state.selected) { toast(`[dxbidebug] bailed early (hash ${location.hash === hash}, state ${!!state}, selected ${!!(state && state.selected)})`, 9000); handoff = null; return; }
     const stream = state.selected.stream || {};
+    toast(`[dxbidebug] stream ${stream.infoHash ? "torrent" : stream.url ? "direct" : "none"} · playback ${state.stream && state.stream.type || "?"}`, 9000);
     // Trailers are YouTube videos, which Stremio plays through a streaming server (none on a TV).
     // dx.bi's trailer player shows them; only one whose owner forbids embedding goes to the YouTube app
     if (stream.ytId) {
@@ -682,13 +686,15 @@
     // otherwise the choice is offered for this stream
     let torrent = false;
     // (an iPhone plays torrents on the device itself through its torrentUrl bridge, like a TV)
-    // (an iPhone's page can't reach the server, so Stremio may not have made its address: made here)
-    const server = bridge.serverUp && stream.infoHash ? (await profileSettings()).streamingServerUrl : "";
+    // (an iPhone's page can't reach the server, so Stremio may not have made its address: made here,
+    // at the server address the app keeps in Settings → Playback)
+    const server = bridge.serverUp && stream.infoHash ? (bridge.streamingServerUrl ? bridge.streamingServerUrl(TOKEN) : (await profileSettings()).streamingServerUrl) : "";
     if (!url && server && serverUp) {
       const trackers = [...(stream.announce || []), ...(stream.sources || [])].filter((x) => /^tracker:/.test(x)).map((x) => `tr=${encodeURIComponent(x.replace(/^tracker:/, ""))}`);
       url = `${server.replace(/\/?$/, "/")}${encodeURIComponent(stream.infoHash)}/${Number.isInteger(stream.fileIdx) ? stream.fileIdx : -1}${trackers.length ? `?${trackers.join("&")}` : ""}`;
     }
     if (!url && stream.infoHash && !bridge.torrentUrl) {
+      toast(`[dxbidebug] no url, no torrent bridge`, 8000);
       handoff = null;
       if (location.hash === hash) history.back();
       toast(server
@@ -703,6 +709,7 @@
       // can see it (the video just never started): the app asks instead
       if (!onTv && PHONE) {
         const choice = await native.askTorrent();
+        console.log("[dxbidebug] askTorrent", choice);
         if ((choice === 0 || choice === 1) && location.hash === hash) {
           onTv = true;
           if (choice === 1) native.saveSetting(PLUGIN.replace(/\.plugin\.js$/, ""), "tvTorrents", "true");
@@ -732,6 +739,7 @@
       const name = (stream.behaviorHints && stream.behaviorHints.filename) || "";
       // (await: an iPhone answers through a promise, Android straight away)
       url = await native.torrentUrl(JSON.stringify({ infoHash: stream.infoHash, fileIdx: Number.isInteger(stream.fileIdx) ? stream.fileIdx : -1, trackers, name })) || null;
+      toast(`[dxbidebug] device torrent: ${url ? "started" : "failed"}`, 8000);
       torrent = !!url;
       if (!url) {
         handoff = null;
@@ -774,7 +782,7 @@
         ? Promise.race([dx.skipSegments(meta.type || (metaPath && metaPath.type), meta.id || (metaPath && metaPath.id), videoId).catch(() => []), new Promise((r) => setTimeout(() => r([]), 4000))])
         : [],
     ]);
-    if (location.hash !== hash) { handoff = null; return; }
+    if (location.hash !== hash) { toast(`[dxbidebug] left the player before starting (${location.hash})`, 8000); handoff = null; return; }
     // the stream's own subtitle files first, then the subtitle addons'
     const subtitles = await pickSubtitles([
       ...(stream.subtitles || []).map((s) => ({ ...s, source: "stream" })),
@@ -786,39 +794,47 @@
     tv.partyVideo = new NativeVideo();
     partySeen = "";
     note(`playing in dx.bi's player: ${describeStream(stream, url, torrent, headers)}`);
-    native.play(JSON.stringify({
-      hash,
-      videoId,
-      skips,
-      torrent,
-      autoSkip: (dx && dx.settings && dx.settings.autoSkip) || "off",
-      clock: !(dx && dx.settings) || dx.settings.playerClock !== false,
-      accent: await accentFor(meta),
-      next: nextLink(state) ? { title: nextTitle(state.nextVideo), thumbnail: state.nextVideo.thumbnail || "" } : null,
-      upNext: (dx && dx.settings && dx.settings.upNext) || "10",
-      audioLanguage: profile.audioLanguage || "",
-      // (empty: subtitles start off)
-      subtitleLanguage,
-      // Stremio's subtitle settings (Settings → Player), drawn the same way by the native player
-      subtitleStyle: {
-        size: profile.subtitlesSize,
-        offset: profile.subtitlesOffset,
-        bold: profile.subtitlesBold,
-        text: profile.subtitlesTextColor,
-        background: profile.subtitlesBackgroundColor,
-        outline: profile.subtitlesOutlineColor,
-        opacity: profile.subtitlesOpacity,
-      },
-      url,
-      title: meta.name || state.title || stream.title || "dx.bi",
-      subtitle: episode,
-      startMs: resumeMs,
-      headers,
-      subtitles,
-      background: meta.background || meta.poster || "",
-      // (the lock screen's picture)
-      poster: meta.poster || "",
-    }));
+    toast(`[dxbidebug] opening player: ${url.slice(0, 60)}`, 9000);
+    let payload;
+    try {
+      payload = JSON.stringify({
+        hash,
+        videoId,
+        skips,
+        torrent,
+        autoSkip: (dx && dx.settings && dx.settings.autoSkip) || "off",
+        clock: !(dx && dx.settings) || dx.settings.playerClock !== false,
+        accent: await accentFor(meta),
+        next: nextLink(state) ? { title: nextTitle(state.nextVideo), thumbnail: state.nextVideo.thumbnail || "" } : null,
+        upNext: (dx && dx.settings && dx.settings.upNext) || "10",
+        audioLanguage: profile.audioLanguage || "",
+        // (empty: subtitles start off)
+        subtitleLanguage,
+        // Stremio's subtitle settings (Settings → Player), drawn the same way by the native player
+        subtitleStyle: {
+          size: profile.subtitlesSize,
+          offset: profile.subtitlesOffset,
+          bold: profile.subtitlesBold,
+          text: profile.subtitlesTextColor,
+          background: profile.subtitlesBackgroundColor,
+          outline: profile.subtitlesOutlineColor,
+          opacity: profile.subtitlesOpacity,
+        },
+        url,
+        title: meta.name || state.title || stream.title || "dx.bi",
+        subtitle: episode,
+        startMs: resumeMs,
+        headers,
+        subtitles,
+        background: meta.background || meta.poster || "",
+        // (the lock screen's picture)
+        poster: meta.poster || "",
+      });
+      native.play(payload);
+      toast("[dxbidebug] play handed to app", 9000);
+    } catch (err) {
+      toast(`[dxbidebug] play failed: ${err && err.message}`, 15000);
+    }
   }
 
   // Watch party: the party works with a video element, so it gets this stand-in for the native player
@@ -982,9 +998,18 @@
     if (error) toast(`This stream couldn't play: ${error}. Try another one.`, 7000);
   }
 
+  /**
+   * The app gave up on a handoff (its launch screen was cancelled): stop waiting on the torrent,
+   * and leave the player screen for the title it was going to play
+   */
+  tv.cancelHandoff = () => {
+    handoff = null;
+    playHereOnce = null;
+    if (/^#\/player\//.test(location.hash)) history.back();
+  };
+
   // The native player closed: the app keeps how (see PlaybackBus) until the page takes it
-  let resuming = false;
-  tv.playerClosed = () => {
+  let resuming = false;  tv.playerClosed = () => {
     if (resuming) return; // picked up once the restarted page is back on the player screen
     const raw = native.takePendingClose();
     if (!raw) return;
@@ -1155,6 +1180,7 @@
   }
 
   function onRoute() {
+    toast(`[dxbidebug] route ${location.hash.slice(0, 70)}`, 6000);
     ensureSettingsEntry();
     if (/^#\/player\//.test(location.hash)) startHandoff();
     if (/^#\/search\?search=./.test(location.hash) && document.activeElement && document.activeElement.tagName !== "INPUT") resultsFirst();
@@ -1162,6 +1188,7 @@
 
   window.addEventListener("hashchange", onRoute);
   const start = () => {
+    toast("[dxbidebug] dxbi-tv.js started", 6000);
     ensureStyle();
     loadPlugin();
     resumePlayback();

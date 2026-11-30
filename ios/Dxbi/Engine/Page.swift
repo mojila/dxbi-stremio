@@ -44,6 +44,17 @@ final class Page: NSObject {
 
     private let settings = UserDefaults.standard
 
+    /** The streaming server's address, for the page's streamingServerUrl bridge */
+    var serverAddress = "" {
+        didSet { ios("window.__dxbiIos && (window.__dxbiIos.serverAddress = \(Json.quote(serverAddress)))") }
+    }
+
+    /** Runs in the page, if there is one (before its scripts start there's nothing to run it in) */
+    private func ios(_ script: String) {
+        guard webView.url != nil else { return }
+        js(script)
+    }
+
     override init() {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
@@ -117,7 +128,7 @@ final class Page: NSObject {
             try { Object.defineProperty(window, name, { value: undefined, configurable: false, writable: false }); } catch (_) {}
           }
           const post = (message) => { try { window.webkit.messageHandlers.dxbi.postMessage(message); } catch (_) {} };
-          const ios = (window.__dxbiIos = { settings: \(Json.encode(savedSettings)), plugin: \(Json.quote(resource("dxbi.plugin.js"))), active: "", pendingClose: "", utcOffset: \(Self.utcOffset) });
+          const ios = (window.__dxbiIos = { settings: \(Json.encode(savedSettings)), plugin: \(Json.quote(resource("dxbi.plugin.js"))), active: "", pendingClose: "", utcOffset: \(Self.utcOffset), serverAddress: \(Json.quote(serverAddress)) });
           window.DxbiTV = {
             pluginSource: () => ios.plugin,
             getSettings: (t, plugin) => JSON.stringify(ios.settings[plugin] || {}),
@@ -152,6 +163,9 @@ final class Page: NSObject {
               post({ op: "serverUp", id, url });
               setTimeout(() => { if (ios.answers[id]) { delete ios.answers[id]; resolve(false); } }, 8000);
             }),
+            // The streaming server's address, from the app's settings (given as the page starts, and
+            // each time it's ready; Stremio's own setting in the page can lag behind the app's)
+            streamingServerUrl: () => ios.serverAddress,
             deviceInfo: () => \(Json.quote(Json.encode(device))),
             // minutes ahead of UTC on the phone's own clock (the plugin's deviceClock: times as the phone shows them)
             utcOffset: () => ios.utcOffset,
@@ -213,6 +227,7 @@ final class Page: NSObject {
         case "ready":
             // a page that started again has forgotten what was watched
             if !watched.isEmpty { send("watch", ["fields": watched]) }
+            js("window.__dxbiIos && (window.__dxbiIos.serverAddress = \(Json.quote(serverAddress)))")
             onReady?()
         case "event":
             onEvent?(message.string("event"), message.object("args"))
@@ -262,12 +277,15 @@ final class Page: NSObject {
                 let url: String
                 do {
                     let asked = Json.decode(body.string("json")) as? JSON ?? [:]
+                    print("[dxbidebug] torrentUrl asked \(asked)")
                     url = try await TorrentCenter.shared.localURL(
                         infoHash: asked.string("infoHash"),
                         fileIdx: asked.int("fileIdx", -1),
                         trackers: asked.strings("trackers"),
                         name: asked.string("name"))
+                    print("[dxbidebug] torrentUrl answered \(url)")
                 } catch {
+                    print("[dxbidebug] torrentUrl failed \(error)")
                     onToast?((error as? LocalizedError)?.errorDescription ?? "Couldn't start the torrent. Try another stream.")
                     url = ""
                 }

@@ -165,7 +165,7 @@ dx.bi for iPhone (iOS 18 or later) has its own screens in Apple's style, Liquid 
 Good to know:
 
 - With a free Apple ID, apps you sideload have to be refreshed every 7 days. SideStore and AltStore do it for you; with Sideloadly, install it again.
-- Torrents don't play on the iPhone itself: they need dx.bi or Stremio running on a computer on the same Wi-Fi (*Profile → Playback → Streaming server*). Debrid streams play straight away.
+- Torrents don't play on the iPhone itself: they need dx.bi or Stremio running on a computer (*Profile → Playback*: its streaming server URL, or its streaming HTTPS endpoint). Debrid streams play straight away.
 - *Profile → Playback → Play videos in* hands videos to Infuse, VLC, Outplayer or SenPlayer instead. Those can't tell Stremio where you stopped, so the episode counts as watched once it's opened there.
 - When there's a new release, dx.bi says so and opens its page: install the new dxbi.ipa over the old one and your sign-in, settings and downloads stay.
 

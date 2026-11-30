@@ -66,8 +66,15 @@ struct RootView: View {
             } else {
                 WelcomeView()
             }
+            // A stream on its way to the player (a torrent can take a while): it says so meanwhile
+            if let launch = stremio.launch {
+                LaunchOverlay(launch: launch)
+                    .transition(.opacity)
+            }
         }
         .screenBackground()
+        .animation(.easeInOut(duration: 0.25), value: stremio.launch)
+        .animation(.easeInOut(duration: 0.25), value: stremio.launch?.status)
         .overlay(alignment: .top) {
             if let message = stremio.message {
                 Text(message)

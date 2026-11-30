@@ -27,6 +27,14 @@ final class TorrentCenter: LocalHTTPServer.Source {
     private(set) var progress = Progress()
     var onProgress: ((Progress) -> Void)?
 
+    /**
+     * The torrent being fetched (the page asked for its address, it isn't playing yet): what the
+     * tone above the screens shows in the meantime. False from when the engine leaves the session
+     * (the stream failed) until the next play.
+     */
+    private(set) var starting = false
+    var onStarting: (() -> Void)?
+
     /// The engine outlives MainActor hops: libtorrent handles are thread-safe.
     private final class EngineBox: @unchecked Sendable { var engine: TorrentEngine? }
     private let box = EngineBox()
@@ -51,6 +59,17 @@ final class TorrentCenter: LocalHTTPServer.Source {
      * Throws Failure with a user-facing message (shown as a toast).
      */
     func localURL(infoHash: String, fileIdx: Int, trackers: [String], name: String) async throws -> String {
+        starting = true
+        onStarting?()
+        do { return try await fetch(infoHash: infoHash, fileIdx: fileIdx, trackers: trackers, name: name) }
+        catch {
+            starting = false
+            onStarting?()
+            throw error
+        }
+    }
+
+    private func fetch(infoHash: String, fileIdx: Int, trackers: [String], name: String) async throws -> String {
         let hash = infoHash.lowercased()
         let engine = try requireEngine()
         if activeInfoHash != hash {
@@ -94,6 +113,7 @@ final class TorrentCenter: LocalHTTPServer.Source {
         poller?.cancel()
         poller = nil
         progress = Progress()
+        starting = false
         if let hash = activeInfoHash {
             activeInfoHash = nil
             let box = box
